@@ -1,0 +1,51 @@
+#!/bin/bash
+# /usr/bin/systemctl: wrapper around docker-systemctl-replacement so the sandbox behaves
+# like a normal systemd machine:
+#  - drops --root=/ (it means this machine; the stand-in rejects it)
+#  - preset: units without a preset rule are enabled, as real systemd does
+#  - read-only commands run as root, because the stand-in's state files are root-only
+#  - postgresql: also acts on the postgresql@VERSION-CLUSTER units that systemd would
+#    create with Debian's generator (the stand-in doesn't run generators)
+SHIM=/usr/local/lib/systemctl3.py
+args=()
+for a in "$@"; do [[ $a == --root=/ ]] || args+=("$a"); done
+cmd=""
+for a in "${args[@]}"; do [[ $a == -* ]] || { cmd=$a; break; }; done
+
+case $cmd in
+  status|is-active|is-enabled|is-failed|list-units|list-unit-files|show|cat)
+    [[ $EUID -eq 0 ]] || exec sudo -n "$SHIM" "${args[@]}" ;;
+esac
+
+# Units named after the command word, with postgresql expanded to its clusters.
+units=() seen=""
+for u in "${args[@]}"; do
+  [[ $u == -* ]] && continue
+  [[ -z $seen ]] && { seen=1; continue; }
+  units+=("$u")
+  if [[ $u == postgresql || $u == postgresql.service ]]; then
+    for f in /etc/postgresql/*/*/start.conf; do
+      [[ -e $f ]] && grep -q '^auto' "$f" || continue
+      d=${f%/start.conf}; c=${d##*/}; v=${d%/*}; v=${v##*/}
+      units+=("postgresql@$v-$c.service")
+    done
+  fi
+done
+
+case $cmd in
+  default)   # boot: start enabled services, plus postgres clusters (Debian's generator)
+    "$SHIM" "${args[@]}"; rc=$?
+    [[ $("$SHIM" is-enabled postgresql.service 2>/dev/null) == enabled ]] && "$0" start postgresql
+    exit $rc ;;
+  preset)
+    rc=0
+    for u in "${units[@]}"; do
+      [[ $("$SHIM" get-preset "$u" 2>/dev/null) == disable ]] || "$SHIM" enable "$u" || rc=1
+    done
+    exit $rc ;;
+  start|stop|restart|reload|try-restart|reload-or-restart|enable|disable)
+    opts=()
+    for a in "${args[@]}"; do [[ $a == -* ]] && opts+=("$a"); done
+    exec "$SHIM" "${opts[@]}" "$cmd" "${units[@]}" ;;
+esac
+exec "$SHIM" "${args[@]}"

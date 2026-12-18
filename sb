@@ -1,0 +1,322 @@
+#!/usr/bin/env bash
+# sb: minimal sandbox manager. One container per user, gVisor (runsc) by default.
+#
+#   sb create NAME [IMAGE]       new sandbox (from the warm pool unless IMAGE is given)
+#   sb start|stop NAME           start / stop (files kept)
+#   sb rm NAME                   remove; home folder kept and reattached on next create
+#   sb purge NAME                remove including the home folder
+#   sb upgrade NAME              recreate with the current image and config, same home
+#   sb url NAME | sb ls
+#   sb secret NAME set KEY VALUE | rm KEY | ls      env vars in the sandbox's shells
+#   sb secret default set KEY VALUE | rm KEY | ls   copied into every new sandbox
+#   sb backup NAME|--all | sb restore NAME FILE     home folder archives
+#   sb ssh-key NAME add 'PUBKEY' | rm FINGERPRINT | ls   who can `ssh` into NAME
+#   sb pool | repool | reap | firewall              maintenance (ui.py / setup.sh)
+set -euo pipefail
+
+# Site config (written by setup.sh). Plain KEY=value lines; values there win over env.
+[[ -r /etc/sb.conf ]] && . /etc/sb.conf
+
+IMAGE=${SB_IMAGE:-sb-image}
+RUNTIME=${SB_RUNTIME:-runsc}      # runc on a laptop without gVisor
+CPUS=${SB_CPUS:-2}
+MEM=${SB_MEM:-4g}
+PIDS=${SB_PIDS:-512}
+DISK=${SB_DISK:-}                 # e.g. 20G; needs overlay2 on XFS with pquota
+BIND=${SB_BIND:-127.0.0.1}        # 0.0.0.0 = reachable from the network
+HOST=${SB_HOST:-}                 # address shown in URLs; default: this machine's first IP
+DNS=${SB_DNS:-1.1.1.1 8.8.8.8}    # gVisor can't use Docker's built-in DNS on sb-net
+PORT_BASE=${SB_PORT_BASE:-20000}
+POOL=${SB_POOL:-5}                # warm sandboxes kept running for instant create
+IDLE_MIN=${SB_IDLE_MIN:-30}
+BACKUPS=${SB_BACKUP_DIR:-/var/lib/sb/backups}
+KEEP=${SB_BACKUP_KEEP:-7}         # archives kept per sandbox
+UPLOAD=${SB_BACKUP_CMD:-}         # optional, {} = archive path, e.g. "rclone copy {} s3:bucket/sb"
+STATE=${SB_STATE:-$( [[ -w /var/lib/sb ]] && echo /var/lib/sb || echo "$HOME/.sb" )}
+NET=sb-net
+SUBNET=172.30.0.0/16
+
+umask 002   # state files must stay writable by root cron and the docker group
+mkdir -p "$STATE"
+
+die() { echo "sb: $*" >&2; exit 1; }
+ms()  { echo $(( $(date +%s%N) / 1000000 )); }
+rand() { head -c "$1" /dev/urandom | base64 | tr '+/' 'xy' | tr -d '='; }
+
+name() {
+  [[ ${1:-} =~ ^[a-z0-9][a-z0-9-]{0,30}$ ]] || die "name must match [a-z0-9-], max 31 chars"
+  [[ $1 != pool-* && $1 != default ]] || die "names starting with pool- and the name default are reserved"
+  [[ $1 != *--* ]] || die "names can't contain -- (used in preview addresses)"
+  echo "sb-$1"
+}
+
+next_port() {
+  local max
+  max=$(docker ps -aq --filter label=sb=1 | xargs -r docker inspect -f '{{index .Config.Labels "sb.port"}}' | sort -n | tail -1)
+  echo $(( ${max:-$((PORT_BASE - 1))} + 1 ))
+}
+
+url() {
+  local c port pass h=$HOST
+  c=$(name "$1")
+  port=$(docker inspect -f '{{index .Config.Labels "sb.port"}}' "$c")
+  pass=$(docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$c" | sed -n 's/^SB_AUTH=dev://p')
+  [[ -n $h ]] || { [[ $BIND == 0.0.0.0 ]] && h=$(hostname -I | awk '{print $1}') || h=$BIND; }
+  echo "http://$h:$port  user: dev  pass: $pass"
+  [[ -z ${SB_DOMAIN:-} ]] || echo "http://$1.$SB_DOMAIN:${SB_GATEWAY_PORT:-8000}  (wakes it if stopped)"
+}
+
+home_vol() { docker inspect -f '{{range .Mounts}}{{if eq .Destination "/home/dev"}}{{.Name}}{{end}}{{end}}' "$1"; }
+
+# Start a new sandbox container named $1 (full name), home volume $2, image $3.
+# Port allocation is serialized.
+run() (
+  exec 9>"$STATE/port.lock"
+  flock 9
+  local port
+  port=$(next_port)
+  printf 'nameserver %s\n' $DNS >"$STATE/resolv.conf"
+  docker run -d --name "$1" --hostname sandbox \
+    --label sb=1 --label "sb.port=$port" --label "sb.token=$(rand 18)" \
+    --runtime "$RUNTIME" --init \
+    --cpus "$CPUS" --memory "$MEM" --memory-swap "$MEM" --pids-limit "$PIDS" \
+    ${DISK:+--storage-opt "size=$DISK"} \
+    --network "$NET" -p "$BIND:$port:7681" \
+    -v "${2:-$1-home}:/home/dev" -v "$STATE/resolv.conf:/etc/resolv.conf:ro" \
+    -e "SB_AUTH=dev:$(rand 18)" \
+    "${3:-$IMAGE}" >/dev/null
+)
+
+pool_ids() { docker ps -q --filter label=sb=1 --filter name=^sb-pool-; }
+
+# Top the warm pool up to $POOL running sandboxes. One filler at a time.
+pool() (
+  exec 9>"$STATE/pool.lock"
+  flock -n 9 || exit 0
+  local have stopped
+  stopped=$(docker ps -q --filter label=sb=1 --filter name=^sb-pool- --filter status=exited)
+  [[ -z $stopped ]] || docker start $stopped >/dev/null
+  have=$(pool_ids | wc -l)
+  while (( have < POOL )); do
+    run "sb-pool-$(head -c 4 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+    have=$((have + 1))
+  done
+)
+
+# Secrets: KEY='value' lines in ~/.config/sb/env inside the sandbox, loaded by login shells.
+env_edit() {   # container, key to drop; a new line (if any) comes on stdin
+  docker exec -i -u dev "$1" sh -c '
+    umask 077; mkdir -p ~/.config/sb; f=~/.config/sb/env; touch "$f"
+    grep -v "^$0=" "$f" > "$f.new" || true; cat >> "$f.new"; mv "$f.new" "$f"' "$2"
+}
+
+secret() {
+  local who=${1:-} op=${2:-} key=${3:-} c f
+  [[ -z $key || $key =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || die "bad key: $key"
+  if [[ $who == default ]]; then
+    f="$STATE/secrets.env"; touch "$f"; chmod 660 "$f"
+    case $op in
+      set) { grep -v "^$key=" "$f" || true; printf '%s=%q\n' "$key" "${4:-}"; } > "$f.new"; mv "$f.new" "$f" ;;
+      rm)  { grep -v "^$key=" "$f" || true; } > "$f.new"; mv "$f.new" "$f" ;;
+      ls)  cut -d= -f1 "$f" ;;
+      *)   die "usage: sb secret default set KEY VALUE | rm KEY | ls" ;;
+    esac
+    return
+  fi
+  c=$(name "$who")
+  [[ $(docker inspect -f '{{.State.Running}}' "$c") == true ]] || docker start "$c" >/dev/null
+  case $op in
+    set) printf '%s=%q\n' "$key" "${4:-}" | env_edit "$c" "$key" ;;
+    rm)  env_edit "$c" "$key" </dev/null ;;
+    ls)  docker exec -u dev "$c" sh -c 'cut -d= -f1 ~/.config/sb/env 2>/dev/null' || true ;;
+    *)   die "usage: sb secret NAME set KEY VALUE | rm KEY | ls" ;;
+  esac
+}
+
+# Copy default secrets into a new sandbox; keys it already has win.
+apply_defaults() {
+  local f="$STATE/secrets.env" line key
+  [[ -s $f ]] || return 0
+  while IFS= read -r line; do
+    key=${line%%=*}
+    docker exec -u dev "$1" sh -c 'grep -q "^$0=" ~/.config/sb/env 2>/dev/null' "$key" ||
+      printf '%s\n' "$line" | env_edit "$1" "$key"
+  done < "$f"
+}
+
+create() {
+  local c t0 id vol img=${2:-$IMAGE} how=cold
+  c=$(name "$1")
+  t0=$(ms)
+  docker inspect "$c" >/dev/null 2>&1 && die "$c already exists"
+  # A returning user gets their old home volume back, which needs a cold start.
+  vol=$(cat "$STATE/home.$c" 2>/dev/null || echo "$c-home")
+  if [[ $img == "$IMAGE" ]] && ! docker volume inspect "$vol" >/dev/null 2>&1; then
+    for id in $(pool_ids); do
+      # rename is atomic: if a concurrent create took this one, try the next.
+      docker rename "$id" "$c" 2>/dev/null && { how=pool; break; }
+    done
+  fi
+  [[ $how == pool ]] || run "$c" "$vol" "$img"
+  rm -f "$STATE/home.$c"
+  ( pool >/dev/null 2>&1 & )   # before any output, so a closed pipe can't skip it
+  apply_defaults "$c"
+  echo "ready in $(( $(ms) - t0 )) ms ($how)"
+  url "$1"
+}
+
+# Stop sandboxes with no CPU or network activity for IDLE_MIN minutes.
+# Activity, not open connections: an agent can run for an hour with no browser attached.
+# Pool sandboxes are idle by design and are skipped.
+reap() {
+  local now c cpu net f last prev ids
+  now=$(date +%s)
+  ids=$(docker ps --filter label=sb=1 --format '{{.Names}}' | grep -v '^sb-pool-' || true)
+  [[ -n $ids ]] || return 0
+  # shellcheck disable=SC2086
+  docker stats --no-stream --format '{{.Name}} {{.CPUPerc}} {{.NetIO}}' $ids |
+  while read -r c cpu net; do
+    f="$STATE/$c"
+    read -r last prev 2>/dev/null <"$f" || { last=$now; prev=; }
+    if awk -v p="${cpu%\%}" 'BEGIN{exit !(p >= 1.0)}' || [[ $net != "$prev" ]]; then
+      last=$now
+    fi
+    echo "$last $net" >"$f"
+    if (( now - last > IDLE_MIN * 60 )); then
+      echo "stopping idle $c"
+      docker stop "$c" >/dev/null && rm -f "$f"
+    fi
+  done
+}
+
+# Home folder archive via a throwaway container (plain runc: it only runs tar).
+backup() {
+  local c v f
+  mkdir -p "$BACKUPS"
+  if [[ ${1:-} == --all ]]; then
+    for c in $(docker ps -a --filter label=sb=1 --format '{{.Names}}' | grep -v '^sb-pool-'); do
+      backup "${c#sb-}" || echo "backup of $c failed" >&2
+    done
+    return 0
+  fi
+  c=$(name "${1:-}"); v=$(home_vol "$c")
+  f="$c-$(date +%Y%m%d-%H%M%S).tgz"
+  docker run --rm --runtime runc --network none -v "$v:/h:ro" -v "$BACKUPS:/b" --entrypoint tar \
+    "$IMAGE" czf "/b/$f" -C /h .
+  echo "$BACKUPS/$f"
+  [[ -z $UPLOAD ]] || sh -c "${UPLOAD//\{\}/$BACKUPS/$f}"
+  # shellcheck disable=SC2012
+  ls -1t "$BACKUPS/$c"-*.tgz | tail -n +$((KEEP + 1)) | xargs -r rm -f
+}
+
+restore() {
+  local c v f=${2:-}
+  c=$(name "${1:-}"); [[ -f $f ]] || die "no such archive: $f"
+  v=$(home_vol "$c")
+  docker stop "$c" >/dev/null
+  docker run --rm --runtime runc --network none -v "$v:/h" -v "$(realpath "$f"):/a.tgz:ro" \
+    --entrypoint sh "$IMAGE" -c 'find /h -mindepth 1 -delete && tar xzf /a.tgz -C /h'
+  docker start "$c" >/dev/null
+  echo "restored $c from $f"
+}
+
+# Egress rules for the sandbox network: no SMTP spam, no cloud metadata endpoint.
+# Run as root at boot by sb-firewall.service (iptables rules don't survive a reboot).
+# SSH: one SSH server (started by ui.py) for all sandboxes. Each public key is stored with a
+# forced command naming its sandbox, so the key decides where you land.
+KEYS=$STATE/ssh/authorized_keys
+keyfp() { ssh-keygen -lf <(grep -oE '(ssh-|ecdsa-|sk-)[^ ]+ [^ ]+' <<<"$1") 2>/dev/null | awk '{print $2}' || true; }
+ssh_key() {
+  local c n=$1 op=${2:-ls} k fp tmp; c=$(name "$n"); mkdir -p "$STATE/ssh"; touch "$KEYS"
+  case $op in
+    add) k=${3:-}; tmp=$(mktemp); printf '%s\n' "$k" >"$tmp"
+         fp=$(ssh-keygen -lf "$tmp" 2>/dev/null | awk '{print $2}' || true); rm -f "$tmp"
+         [[ -n $fp && $k != *$'\n'* && $k =~ ^(ssh-|ecdsa-|sk-) ]] || die "not a public key (paste one line, e.g. ssh-ed25519 AAAA... you@laptop)"
+         grep -qF " sb=$n " "$KEYS" && ssh_key "$n" ls | grep -qF "$fp" && die "that key is already on $n"
+         printf 'command="%s ssh-login %s",restrict,pty %s sb=%s \n' "$(realpath "$0")" "$n" "$k" "$n" >>"$KEYS"
+         echo "added $fp to $c" ;;
+    rm)  [[ -n ${3:-} ]] || die "usage: sb ssh-key NAME rm FINGERPRINT"
+         tmp=$(mktemp)
+         while IFS= read -r line; do
+           [[ $line == *" sb=$n " && $(keyfp "$line") == "$3" ]] && continue
+           printf '%s\n' "$line"
+         done <"$KEYS" >"$tmp"; cat "$tmp" >"$KEYS"; rm -f "$tmp"; echo "removed" ;;
+    ls)  while IFS= read -r line; do
+           [[ $line == *" sb=$n " ]] || continue
+           keyfp "$line"
+         done <"$KEYS" ;;
+    *)   die "usage: sb ssh-key NAME add 'PUBKEY' | rm FINGERPRINT | ls" ;;
+  esac
+}
+# Forced command for SSH keys: a shell in the sandbox's tmux session (the same one the web
+# terminal shows), or the command the client asked for, or sftp for scp/sftp/rsync.
+# One key may open several sandboxes; then the client picks one, either as the first word
+# (ssh -t ... alice) or with -o SetEnv=SB=alice (which also works for scp/sftp/rsync).
+ssh_login() {
+  local c cmd=${SSH_ORIGINAL_COMMAND:-} want=${SB:-} blob allowed=() n first
+  # sshd writes the key that logged in to $SSH_USER_AUTH (ExposeAuthInfo); find every
+  # sandbox that key was added to. Without it, only the sandbox on the matching line.
+  blob=$(awk '$1=="publickey"{print $3; exit}' "${SSH_USER_AUTH:-/dev/null}" 2>/dev/null || true)
+  if [[ -n $blob ]]; then
+    mapfile -t allowed < <(grep -F " $blob " "$KEYS" | grep -oE ' sb=[a-z0-9-]+ $' | sed 's/^ sb=//; s/ $//' | sort -u)
+  fi
+  ((${#allowed[@]})) || allowed=("$1")
+  first=${cmd%% *}
+  if [[ -z $want && -n $first ]] && printf '%s\n' "${allowed[@]}" | grep -qxF "$first"; then
+    want=$first; [[ $cmd == *" "* ]] && cmd=${cmd#* } || cmd=""
+  fi
+  if [[ -z $want ]]; then
+    ((${#allowed[@]} == 1)) || die "this key opens ${allowed[*]}. Pick one: ssh -t -p ${SB_SSH_PORT:-2222} $USER@<host> ${allowed[0]}  (or -o SetEnv=SB=${allowed[0]})"
+    want=${allowed[0]}
+  fi
+  printf '%s\n' "${allowed[@]}" | grep -qxF "$want" || die "this key can't open $want (it opens: ${allowed[*]})"
+  c=$(name "$want")
+  [[ $(docker inspect -f '{{.State.Running}}' "$c" 2>/dev/null) == true ]] || docker start "$c" >/dev/null || die "no sandbox $want"
+  local ex=(docker exec -i -u dev -w /home/dev -e "TERM=${TERM:-xterm-256color}" "$c")
+  [[ -t 0 ]] && ex=(docker exec -it -u dev -w /home/dev -e "TERM=${TERM:-xterm-256color}" "$c")
+  case $cmd in
+    "")  exec "${ex[@]}" tmux new -A -s main ;;
+    internal-sftp|sftp|*/sftp-server*) exec docker exec -i -u dev -w /home/dev "$c" /usr/lib/openssh/sftp-server ;;
+    *)   exec "${ex[@]}" bash -lc "$cmd" ;;
+  esac
+}
+
+firewall() {
+  local rule
+  for rule in "-p tcp --dport 25" "-d 169.254.169.254"; do
+    # shellcheck disable=SC2086
+    iptables -C DOCKER-USER -s "$SUBNET" $rule -j DROP 2>/dev/null ||
+      iptables -I DOCKER-USER -s "$SUBNET" $rule -j DROP
+  done
+}
+
+cmd=${1:-}; shift || true
+case $cmd in
+  create)  create "${1:-}" "${2:-}" ;;
+  start)   docker start "$(name "${1:-}")" >/dev/null && url "$1" ;;
+  stop)    docker stop "$(name "${1:-}")" >/dev/null ;;
+  rm)      c=$(name "${1:-}"); v=$(home_vol "$c"); docker rm -f "$c" >/dev/null; echo "$v" >"$STATE/home.$c"
+           echo "removed $c; home kept. Wipe it with: sb purge $1" ;;
+  purge)   c=$(name "${1:-}")
+           v=$(docker inspect "$c" >/dev/null 2>&1 && home_vol "$c" || cat "$STATE/home.$c" 2>/dev/null || echo "$c-home")
+           docker rm -f "$c" >/dev/null 2>&1 || true; docker volume rm "$v" >/dev/null 2>&1 || true
+           rm -f "$STATE/home.$c" "$STATE/$c"
+           [[ -f $KEYS ]] && { grep -vF " sb=$1 " "$KEYS" >"$KEYS.tmp" || true; cat "$KEYS.tmp" >"$KEYS"; rm -f "$KEYS.tmp"; }
+           echo "deleted $c, its home folder and its SSH keys" ;;
+  upgrade) c=$(name "${1:-}"); v=$(home_vol "$c")
+           docker rm -f "$c" >/dev/null; echo "$v" >"$STATE/home.$c"; create "$1" ;;
+  url)     url "${1:-}" ;;
+  ssh-key) ssh_key "${1:-}" "${2:-}" "${3:-}" ;;
+  ssh-login) ssh_login "${1:-}" ;;
+  ls)      docker ps -a --filter label=sb=1 --format 'table {{.Names}}\t{{.Status}}\t{{.Label "sb.port"}}' ;;
+  secret)  secret "$@" ;;
+  backup)  backup "${1:-}" ;;
+  restore) restore "${1:-}" "${2:-}" ;;
+  pool)    pool ;;
+  repool)  for id in $(docker ps -aq --filter label=sb=1 --filter name=^sb-pool-); do  # after image/config changes
+             v=$(home_vol "$id"); docker rm -f "$id" >/dev/null; docker volume rm "$v" >/dev/null
+           done ;;   # ui.py refills the pool from the current image
+  reap)    reap ;;
+  firewall) firewall ;;
+  *)       sed -n '2,13p' "$0"; exit 1 ;;
+esac
